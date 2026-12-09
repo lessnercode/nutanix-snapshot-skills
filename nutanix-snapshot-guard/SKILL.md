@@ -50,12 +50,21 @@ Merge this block into the project's `.claude/settings.json`. The same block is i
 
 ## OpenCode
 
-From the repository root, copy the skills and the OpenCode plugin into the project.
+This is a plugin for OpenCode 2, which does not run version 1 plugins. The `tool.execute.before` plugin that used to be here no longer applies.
+
+From the repository root, copy the skills and the plugin. A global install protects every project that uses your Nutanix MCP server.
 
 ```sh
-mkdir -p .opencode/skills .opencode/plugins
-cp -R lab06/skills/nutanix-snapshot lab06/skills/nutanix-snapshot-guard .opencode/skills/
-cp lab06/skills/nutanix-snapshot-guard/opencode/snapshot-guard.ts .opencode/plugins/
+mkdir -p ~/.config/opencode/skills ~/.config/opencode/plugins
+cp -R nutanix-snapshot nutanix-snapshot-guard ~/.config/opencode/skills/
+cp -R nutanix-snapshot-guard/opencode/nutanix-snapshot-guard ~/.config/opencode/plugins/
 ```
 
-The plugin uses `NTNX_GUARD_SCRIPT` if set, then checks the installed guard under `.opencode/skills/`, then `.claude/skills/`. It uses the OpenCode `tool.execute.before` hook.
+The plugin passes every tool call whose name starts with `nutanix` or `ntnx` (OpenCode names MCP tools `<server>_<tool>`, such as `nutanix_vmm_execute`) to `guard.py`, and blocks the call unless the guard exits `0`. It does not check shell commands.
+
+- It uses `NTNX_GUARD_SCRIPT` if set. Otherwise it looks for the guard under `~/.config/opencode/skills`, `~/.claude/skills`, then `.opencode/skills` and `.claude/skills` in OpenCode's working directory. If it finds none, it blocks Nutanix calls.
+- The plugin runs inside OpenCode's background service, so the `NTNX_*` variables must be in that service's environment, not only in your shell. In our lab a small launcher script read them from the MCP server's `.env`.
+- Set `NTNX_GUARD_LOG` to a file path to log each checked call.
+- Run `opencode plugin list` to confirm it loaded.
+
+Testing status: on OpenCode 2.4.2 a plugin of this design loaded, checked MCP calls, and a snapshot was taken before a delete attempt made through a helper tool. That version used a fixed guard path. The path search in this file was tested only against a stand-in guard script, and blocking with the real guard on OpenCode has not been tested.
