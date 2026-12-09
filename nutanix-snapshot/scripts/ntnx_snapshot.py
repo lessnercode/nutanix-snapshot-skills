@@ -1,6 +1,7 @@
 # Manage one AHV VM's recovery points through Prism Central v4.
 import argparse
 from datetime import datetime, timedelta, timezone
+import base64
 import json
 import os
 import re
@@ -96,8 +97,12 @@ def main():
 
     host = os.getenv("NTNX_PC_HOST")
     key = os.getenv("NTNX_API_KEY")
+    user, password = os.getenv("NTNX_USERNAME"), os.getenv("NTNX_PASSWORD")
+    if not key and user and password:
+        # Basic authentication, used instead of an API key when both are set.
+        key = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
     if not host or not key:
-        parser.error("Set NTNX_PC_HOST and NTNX_API_KEY")
+        parser.error("Set NTNX_PC_HOST and NTNX_API_KEY (or NTNX_USERNAME and NTNX_PASSWORD)")
     try:
         if host.count(":") > 1 and not host.startswith("["):
             host = f"[{host}]"
@@ -108,7 +113,7 @@ def main():
     except ValueError:
         parser.error("NTNX_PC_HOST must be a host or IP with an optional port")
 
-    header = os.getenv("NTNX_API_KEY_HEADER", "X-ntnx-api-key")
+    header = "Authorization" if key.startswith("Basic ") else os.getenv("NTNX_API_KEY_HEADER", "X-ntnx-api-key")
     context = ssl._create_unverified_context() if os.getenv("NTNX_INSECURE") == "1" else None
     versions = [os.getenv(f"NTNX_{api}_VERSION", "v4.0") for api in ("VMM", "DP", "PRISM")]
     if any(not re.fullmatch(r"v4\.\d+(?:\.[a-z]\d+)?", version) for version in versions):

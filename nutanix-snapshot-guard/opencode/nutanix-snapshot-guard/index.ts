@@ -1,7 +1,6 @@
 // OpenCode 2 plugin: run the Nutanix snapshot guard before Nutanix MCP tool calls.
 // The guard (scripts/guard.py) decides which calls are risky and takes the recovery point.
-// This plugin only passes each Nutanix tool call to it and blocks the call unless it exits 0.
-// Shell commands are not checked.
+// This plugin passes Nutanix, shell and file tool calls to it and blocks the call unless it exits 0.
 import { Plugin } from "@opencode/plugin"
 import { spawn } from "node:child_process"
 import { appendFileSync, existsSync } from "node:fs"
@@ -67,7 +66,8 @@ export default Plugin.define({
   async setup(ctx) {
     await ctx.tool.hook("execute.before", async (event) => {
       // OpenCode names MCP tools <server>_<tool>, for example nutanix_vmm_execute.
-      if (!/^(nutanix|ntnx)/i.test(event.tool)) return
+      // Nutanix MCP tools, plus shell and file tools for deletes and system changes on this VM.
+      if (!/^(nutanix|ntnx)/i.test(event.tool) && !/^(bash|write|edit|multiedit|patch|apply_patch)$/i.test(event.tool)) return
       const input = (event.input ?? {}) as Record<string, unknown>
       const call = `${event.tool} operation=${String(input.operation ?? "-")}`
       const script = findGuard()

@@ -7,6 +7,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 
@@ -26,7 +27,115 @@ PACKAGE_ACTIONS = {
     "snap": {"refresh", "install", "remove"},
 }
 OS_UPGRADERS = {"do-release-upgrade", "unattended-upgrade", "unattended-upgrades"}
+SYSTEM_DIRS = ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot", "/opt", "/var", "/root", "/proc", "/sys")
+SCRATCH_DIRS = ("/tmp", "/var/tmp")
+DELETE_COMMANDS = {"rm", "rmdir", "unlink", "shred"}
+# Commands that change every path they are given, and commands that only change the last one.
+CHANGE_ANY = {"mv", "chmod", "chown", "chgrp", "touch", "tee", "truncate", "patch", "mkdir"}
+CHANGE_LAST = {"cp", "install", "ln", "rsync"}
+# System changes with no file argument. None means any use of the command.
+SYSTEM_COMMANDS = {
+    "systemctl": {"enable", "disable", "mask", "unmask", "set-default"},
+    "crontab": None, "useradd": None, "userdel": None, "usermod": None, "groupadd": None, "groupdel": None,
+    "groupmod": None, "passwd": None, "chpasswd": None, "wipefs": None, "fdisk": None, "parted": None,
+    "sgdisk": None, "sfdisk": None, "lvremove": None, "vgremove": None, "lvreduce": None, "update-grub": None,
+    "grub-install": None, "rmmod": None,
+}
+WRAPPERS = {"sudo", "doas", "env", "nice", "nohup", "time", "command", "exec", "ionice", "stdbuf", "timeout"}
+WRAPPER_VALUE_OPTIONS = {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-n", "-s", "-k"}
 SSH_VALUE_OPTIONS = {"-i", "-p", "-l", "-o", "-J", "-F", "-b", "-c", "-E", "-L", "-R", "-D", "-W", "-S", "-m", "-e"}
+
+
+def under(path, roots):
+    return any(path == root or path.startswith(root + "/") for root in roots)
+
+
+def is_system_path(path):
+    if not isinstance(path, str) or not path or path.startswith(("$", "`")):
+        return False
+    path = os.path.normpath(os.path.join(os.getcwd(), os.path.expanduser(path)))
+    return under(path, SYSTEM_DIRS) and not under(path, SCRATCH_DIRS)
+
+
+def only_scratch(paths):
+    paths = [os.path.normpath(os.path.join(os.getcwd(), os.path.expanduser(p))) for p in paths]
+    return bool(paths) and all(not p.startswith(("$", "`")) and under(p, SCRATCH_DIRS) for p in paths)
+
+
+def short(path):
+    return os.path.basename(str(path).rstrip("/")) or "root"
+
+
+def file_action(words):
+    """Local file deletes and system changes. They apply to the VM running the agent."""
+    for position, word in enumerate(words):
+        target = None
+        if word.startswith(">") and not word.startswith(">&"):
+            target = word.lstrip(">") or (words[position + 1] if position + 1 < len(words) else None)
+        if target and is_system_path(target):
+            return {"vm": "@self", "action": f"write {short(target)}"}
+    index = 0
+    while index < len(words):
+        word = words[index]
+        executable = word.rsplit("/", 1)[-1]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
+            index += 1
+        elif executable in WRAPPERS:
+            index += 1
+            while index < len(words) and words[index].startswith("-"):
+                index += 2 if words[index] in WRAPPER_VALUE_OPTIONS else 1
+        else:
+            break
+    if index >= len(words):
+        return None
+    executable = words[index].rsplit("/", 1)[-1]
+    args = words[index + 1:]
+    operands = [arg for arg in args if not arg.startswith("-")]
+    if executable in {"bash", "sh", "zsh", "dash"} and "-c" in args[:-1]:
+        return classify_shell(args[args.index("-c") + 1])
+    if executable == "xargs":
+        return file_action([arg for arg in args if not arg.startswith("-")])
+    if executable == "find":
+        roots = []
+        for arg in args:
+            if arg.startswith(("-", "(", "!")):
+                break
+            roots.append(arg)
+        deleting = "-delete" in args or any(
+            flag in args and args[args.index(flag) + 1:][:1] == ["rm"] for flag in ("-exec", "-execdir", "-ok")
+        )
+        if deleting and not only_scratch(roots or ["."]):
+            return {"vm": "@self", "action": "find delete"}
+        return None
+    if executable in DELETE_COMMANDS:
+        if only_scratch(operands):
+            return None
+        return {"vm": "@self", "action": f"{executable} delete"}
+    if executable in CHANGE_ANY and any(is_system_path(arg) for arg in operands):
+        return {"vm": "@self", "action": f"{executable} system file"}
+    if executable in CHANGE_LAST and operands and is_system_path(operands[-1]):
+        return {"vm": "@self", "action": f"{executable} system file"}
+    if executable == "sed" and any(
+        arg == "--in-place" or arg.startswith("--in-place=") or re.fullmatch(r"-[a-zA-Z]*i[a-zA-Z.]*", arg) for arg in args
+    ) and any(is_system_path(arg) for arg in operands):
+        return {"vm": "@self", "action": "sed system file"}
+    if executable == "dd":
+        for arg in args:
+            if arg.startswith("of="):
+                out = arg[3:]
+                if is_system_path(out) or re.match(r"/dev/(?!null$|zero$|tty$|std|fd/)", out):
+                    return {"vm": "@self", "action": f"dd {short(out)}"}
+    if executable.startswith("mkfs"):
+        return {"vm": "@self", "action": executable}
+    if executable == "sysctl" and any(arg == "-w" or "=" in arg for arg in args):
+        return {"vm": "@self", "action": "sysctl write"}
+    if executable in SYSTEM_COMMANDS:
+        subcommands = SYSTEM_COMMANDS[executable]
+        if executable == "crontab" and "-r" not in args:
+            return None
+        if subcommands is None or (operands and operands[0] in subcommands):
+            return {"vm": "@self", "action": executable}
+    return None
 
 
 def shell_action(words):
@@ -80,7 +189,7 @@ def shell_action(words):
                 if "/vmm/" in path and "/vms/" in path:
                     match = VM_PATH.search(path)
                     return {"vm": match[1] if match else None, "action": method.lower()}
-    return None
+    return file_action(words)
 
 
 def classify_shell(command):
@@ -102,7 +211,16 @@ def classify_shell(command):
 def classify(tool, tool_input):
     tool = tool.lower()
     if tool == "bash":
-        return classify_shell(tool_input.get("command", ""))
+        try:
+            return classify_shell(tool_input.get("command", ""))
+        except ValueError:
+            # Unbalanced quotes. The shell will reject the command, so there is nothing to protect yet.
+            return None
+    if tool in {"write", "edit", "multiedit", "notebookedit", "patch"}:
+        path = tool_input.get("file_path") or tool_input.get("filePath") or tool_input.get("notebook_path")
+        if is_system_path(path):
+            return {"vm": "@self", "action": f"{tool} {short(path)}"}
+        return None
 
     if tool.startswith("mcp__"):
         parts = tool.split("__", 2)
@@ -145,6 +263,30 @@ def self_vm():
     return product_uuid or socket.gethostname()
 
 
+def stamp_path(vm):
+    cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return cache / "ntnx-snapshot-guard" / (re.sub(r"[^A-Za-z0-9._-]+", "_", vm) + ".stamp")
+
+
+def recent_snapshot(vm):
+    """Minutes since the guard last snapshotted this host VM, if inside the reuse window."""
+    try:
+        window = float(os.getenv("NTNX_SELF_SNAPSHOT_MINUTES", "10"))
+        age = (time.time() - stamp_path(vm).stat().st_mtime) / 60
+    except (OSError, ValueError):
+        return None
+    return round(age) if 0 <= age < window else None
+
+
+def mark_snapshot(vm):
+    try:
+        path = stamp_path(vm)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except OSError:
+        pass  # Only costs an extra snapshot next time.
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -155,9 +297,14 @@ def main():
         if not action:
             return 0
         vm = action["vm"]
-        if vm == "@self":
+        local = vm == "@self"
+        if local:
             vm = self_vm()
             if vm is None:
+                return 0
+            recent = recent_snapshot(vm)
+            if recent is not None:
+                print(f"Recovery point for {vm} taken {recent} min ago; reusing it before {action['action']}.", file=sys.stderr)
                 return 0
         if not isinstance(vm, str) or not vm.strip():
             raise ValueError("Could not identify the VM targeted by the destructive action")
@@ -167,7 +314,8 @@ def main():
         resolved = subprocess.run(command + ["resolve", "--vm", vm], capture_output=True, text=True)
         if resolved.returncode == 3:
             # "Not found" can also mean a wrong API version or path, so never allow it.
-            raise RuntimeError(f"Could not confirm target VM {vm!r}: the VM lookup returned not found")
+            hint = " Set NTNX_SELF_VM to this VM's name or extId." if local else ""
+            raise RuntimeError(f"Could not confirm target VM {vm!r}: the VM lookup returned not found.{hint}")
         if resolved.returncode:
             raise RuntimeError(resolved.stderr.strip() or f"resolve exited {resolved.returncode}")
         vm_id = json.loads(resolved.stdout)["extId"]
@@ -177,6 +325,8 @@ def main():
         )
         if taken.returncode:
             raise RuntimeError(taken.stderr.strip() or f"take exited {taken.returncode}")
+        if local:
+            mark_snapshot(vm)
         print(f"Recovery point taken for {vm} before {action['action']}.", file=sys.stderr)
         return 0
     except (AttributeError, KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
