@@ -18,6 +18,7 @@ Claude Code and OpenCode both read this skill. The script uses Python 3 and Pris
 | --- | --- |
 | `NTNX_PC_HOST` | Required Prism Central hostname or IP. Port `9440` is assumed unless supplied. |
 | `NTNX_API_KEY` | Required project-scoped service account API key. |
+| `NTNX_USERNAME`, `NTNX_PASSWORD` | Optional. Basic authentication, used only when `NTNX_API_KEY` is not set. |
 | `NTNX_API_KEY_HEADER` | API key header name. Defaults to `X-ntnx-api-key`. Confirm the name on the lab PC. |
 | `NTNX_DP_VERSION` | Data Protection API version. Defaults to `v4.0`. |
 | `NTNX_VMM_VERSION` | VMM API version. Defaults to `v4.0`. |

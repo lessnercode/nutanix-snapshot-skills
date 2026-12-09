@@ -55,5 +55,50 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual((code, steps), (0, []))
 
 
+RM = {"tool_name": "Bash", "tool_input": {"command": "rm -rf /srv/app"}}
+
+
+class HostVmTests(unittest.TestCase):
+    """File deletes and system changes snapshot the VM that runs the agent."""
+
+    def decide(self, payload, *replies, host="test-vm", cache):
+        done = [subprocess.CompletedProcess([], *reply) for reply in replies]
+        env = {"XDG_CACHE_HOME": cache}
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(guard, "self_vm", return_value=host), \
+                mock.patch.object(guard.subprocess, "run", side_effect=done) as run, \
+                mock.patch.object(guard.sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(guard.sys, "stderr", stderr):
+            code = guard.main()
+        return code, [call.args[0][2] for call in run.call_args_list], stderr.getvalue()
+
+    def test_delete_snapshots_then_reuses_the_recovery_point(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as cache:
+            self.assertEqual(self.decide(RM, FOUND, TAKEN, cache=cache)[:2], (0, ["resolve", "take"]))
+            code, steps, message = self.decide(RM, cache=cache)
+            self.assertEqual((code, steps), (0, []))
+            self.assertIn("reusing it", message)
+
+    def test_failed_snapshot_blocks_and_is_not_reused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as cache:
+            self.assertEqual(self.decide(RM, FOUND, FAILED, cache=cache)[:2], (2, ["resolve", "take"]))
+            self.assertEqual(self.decide(RM, FOUND, TAKEN, cache=cache)[:2], (0, ["resolve", "take"]))
+
+    def test_unidentified_host_blocks_with_hint(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as cache:
+            code, steps, message = self.decide(RM, NOT_FOUND, cache=cache)
+            self.assertEqual((code, steps), (2, ["resolve"]))
+            self.assertIn("NTNX_SELF_VM", message)
+
+    def test_host_that_is_not_nutanix_is_allowed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as cache:
+            self.assertEqual(self.decide(RM, host=None, cache=cache)[:2], (0, []))
+
+
 if __name__ == "__main__":
     unittest.main()
